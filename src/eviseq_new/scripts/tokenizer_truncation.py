@@ -21,8 +21,10 @@ TOKENIZER_FOLDERS = {
     "seam": [f"{SHARED}/users/dungdx4/BERT/pplx-embed-v1-0.6b", f"{SHARED}/dungdx4/BERT/pplx-embed-v1-0.6b"],
     "t5gemma": [f"{SHARED}/users/dungdx4/BERT/t5gemma-2-1b-1b", f"{SHARED}/dungdx4/BERT/t5gemma-2-1b-1b"],
     "qwen4b": [f"{SHARED}/users/dungdx4/BERT/Qwen3-4B", f"{SHARED}/dungdx4/BERT/Qwen3-4B"],
+    "llama3b": [f"{SHARED}/users/dungdx4/BERT/Llama-3.2-3B-Instruct", f"{SHARED}/dungdx4/BERT/Llama-3.2-3B-Instruct"],
 }
-LABELS = {"seam": "SEAM (PPLX encoder)", "t5gemma": "T5Gemma 2 1B", "qwen4b": "Qwen3-4B decoder-only"}
+LABELS = {"seam": "SEAM (PPLX encoder)", "t5gemma": "T5Gemma 2 1B", "qwen4b": "Qwen3-4B decoder-only",
+          "llama3b": "Llama-3.2-3B decoder-only"}
 
 
 @dataclass
@@ -114,14 +116,15 @@ def configured_systems(dataset: str, tokenizers: dict[str, Any]) -> list[System]
         raise SystemExit(f"No T5Gemma config for {dataset}")
     t5 = yaml.safe_load(t5_files[0].read_text(encoding="utf-8"))["data"]
     suite = yaml.safe_load((SOURCE_ROOT / "decoder_baselines/configs/suite.yaml").read_text(encoding="utf-8"))
-    qwen = suite["datasets"][dataset]
+    decoder = suite["datasets"][dataset]
     return [
         System(LABELS["seam"], tokenizers["seam"], int(seam["max_source_length"]),
                str(seam.get("encoder_prefix", "")), True, int(seam["max_target_length"])),
         System(LABELS["t5gemma"], tokenizers["t5gemma"], int(t5["max_source_length"]),
                str(t5.get("source_prefix", "")), True, int(t5["max_target_length"])),
-        System(LABELS["qwen4b"], tokenizers["qwen4b"], int(qwen["max_source_length"]),
-               str(qwen.get("source_prefix", "")), False, int(qwen["max_target_length"])),
+        *(System(LABELS[name], tokenizers[name], int(decoder["max_source_length"]),
+                 str(decoder.get("source_prefix", "")), False, int(decoder["max_target_length"]))
+          for name in ("qwen4b", "llama3b")),
     ]
 
 
@@ -148,7 +151,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="How much of each test document every system's input budget reads.")
     parser.add_argument("--datasets", nargs="+", default=["pubmed", "arxiv", "govreport", "booksum"])
     parser.add_argument("--data-root", type=Path, default=PACKAGE_ROOT / "datasets")
-    parser.add_argument("--tokenizer", action="append", default=[], metavar="seam|t5gemma|qwen4b=PATH")
+    parser.add_argument("--tokenizer", action="append", default=[], metavar="seam|t5gemma|qwen4b|llama3b=PATH")
     parser.add_argument("--output", type=Path, default=PACKAGE_ROOT / "runs/rebuttal/truncation.md")
     args = parser.parse_args(argv)
     tokenizers = load_tokenizers(args.tokenizer)
