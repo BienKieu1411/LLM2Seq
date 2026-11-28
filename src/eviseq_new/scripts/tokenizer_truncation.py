@@ -101,13 +101,31 @@ def markdown(dataset: str, result: dict[str, Any]) -> str:
             f"| {row['read_pct']:.1f} | {row['mean_source_tokens']:.0f} "
             f"| {row['references_over_output_budget_pct']:.1f} |"
         )
-    shared = len(result["read_in_full_by_every_system"])
-    lines += ["", f"Read in full by every system: {shared} of {result['documents']} documents "
-              f"({100 * shared / result['documents']:.1f}%)."]
+    if len(result["systems"]) > 1:
+        shared = len(result["read_in_full_by_every_system"])
+        lines += ["", f"Read in full by every system: {shared} of {result['documents']} documents "
+                  f"({100 * shared / result['documents']:.1f}%)."]
     return "\n".join(lines)
 
 
-def configured_systems(dataset: str, tokenizers: dict[str, Any]) -> list[System]:
+def parse_budgets(
+    values: Sequence[str], datasets: Sequence[str], systems: Sequence[str]
+) -> dict[str, dict[str, int]]:
+    budgets: dict[str, dict[str, int]] = {}
+    for value in values:
+        target, separator, tokens = value.partition("=")
+        dataset, colon, name = target.partition(":")
+        if not separator or not colon or name not in systems or not tokens.isdigit() or int(tokens) < 1:
+            raise SystemExit(f"--budget expects DATASET:NAME=TOKENS with NAME in {sorted(systems)}, got {value!r}")
+        if dataset not in datasets:
+            raise SystemExit(f"--budget names {dataset!r}, which is not in --datasets {list(datasets)}")
+        budgets.setdefault(dataset, {})[name] = int(tokens)
+    return budgets
+
+
+def configured_systems(
+    dataset: str, tokenizers: dict[str, Any], budgets: dict[str, int] | None = None
+) -> list[System]:
     from eviseq_afmr.config import load_config
 
     seam = load_config(PACKAGE_ROOT / "configs" / f"afmr_{dataset}.yaml")["data"]
@@ -117,18 +135,21 @@ def configured_systems(dataset: str, tokenizers: dict[str, Any]) -> list[System]
     t5 = yaml.safe_load(t5_files[0].read_text(encoding="utf-8"))["data"]
     suite = yaml.safe_load((SOURCE_ROOT / "decoder_baselines/configs/suite.yaml").read_text(encoding="utf-8"))
     decoder = suite["datasets"][dataset]
+    systems = {
+        "seam": (seam, "encoder_prefix", True),
+        "t5gemma": (t5, "source_prefix", True),
+        "qwen4b": (decoder, "source_prefix", False),
+        "llama3b": (decoder, "source_prefix", False),
+    }
     return [
-        System(LABELS["seam"], tokenizers["seam"], int(seam["max_source_length"]),
-               str(seam.get("encoder_prefix", "")), True, int(seam["max_target_length"])),
-        System(LABELS["t5gemma"], tokenizers["t5gemma"], int(t5["max_source_length"]),
-               str(t5.get("source_prefix", "")), True, int(t5["max_target_length"])),
-        *(System(LABELS[name], tokenizers[name], int(decoder["max_source_length"]),
-                 str(decoder.get("source_prefix", "")), False, int(decoder["max_target_length"]))
-          for name in ("qwen4b", "llama3b")),
+        System(LABELS[name], tokenizers[name], int((budgets or {}).get(name, data["max_source_length"])),
+               str(data.get(prefix, "")), prefix_in_budget, int(data["max_target_length"]))
+        for name, (data, prefix, prefix_in_budget) in systems.items()
+        if name in tokenizers
     ]
 
 
-def load_tokenizers(overrides: Sequence[str]) -> dict[str, Any]:
+def load_tokenizers(overrides: Sequence[str], systems: Sequence[str] = tuple(TOKENIZER_FOLDERS)) -> dict[str, Any]:
     from transformers import AutoTokenizer
 
     paths = {name: next((folder for folder in folders if Path(folder).is_dir()), None)
@@ -138,6 +159,7 @@ def load_tokenizers(overrides: Sequence[str]) -> dict[str, Any]:
         if not separator or name not in paths:
             raise SystemExit(f"--tokenizer expects NAME=PATH with NAME in {sorted(paths)}, got {value!r}")
         paths[name] = path
+    paths = {name: path for name, path in paths.items() if name in systems}
     missing = [name for name, path in paths.items() if not path]
     if missing:
         raise SystemExit(f"Tokenizer folder not found for {', '.join(missing)}; pass --tokenizer NAME=PATH")
@@ -153,8 +175,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--data-root", type=Path, default=PACKAGE_ROOT / "datasets")
     parser.add_argument("--tokenizer", action="append", default=[], metavar="seam|t5gemma|qwen4b|llama3b=PATH")
     parser.add_argument("--output", type=Path, default=PACKAGE_ROOT / "runs/rebuttal/truncation.md")
+    parser.add_argument("--budget", action="append", default=[], metavar="DATASET:NAME=TOKENS",
+                        help="input budget to use instead of the configured one")
+    parser.add_argument("--systems", nargs="+", choices=list(LABELS), default=list(LABELS),
+                        help="measure only these systems")
     args = parser.parse_args(argv)
-    tokenizers = load_tokenizers(args.tokenizer)
+    budgets = parse_budgets(args.budget, args.datasets, args.systems)
+    tokenizers = load_tokenizers(args.tokenizer, args.systems)
     sections, details = [], {}
     for dataset in args.datasets:
         path = args.data_root / dataset / "test.jsonl"
@@ -162,8 +189,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(f"{dataset}: skipped, {path} not found")
             continue
         documents = [(row["id"], row["source"], row["reference"]) for row in source_documents(path)]
-        details[dataset] = summarise(documents, configured_systems(dataset, tokenizers))
-        sections.append(markdown(dataset, details[dataset]))
+        given = budgets.get(dataset, {})
+        details[dataset] = summarise(documents, configured_systems(dataset, tokenizers, given))
+        section = markdown(dataset, details[dataset])
+        if given:
+            listed = ", ".join(f"{name}={tokens}" for name, tokens in given.items())
+            section += f"\nInput budget set on the command line: {listed}."
+        sections.append(section)
         print(sections[-1], flush=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
