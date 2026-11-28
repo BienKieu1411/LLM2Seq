@@ -103,7 +103,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if not output.exists():
                 print(f"=== paired bootstrap: {candidate} vs {label}", flush=True)
                 subprocess.run(
-                    [sys.executable, "-m", "evaluation.paired_bootstrap", str(scores[candidate]), str(result),
+                    [sys.executable, "-m", "rouge155.paired_bootstrap", str(scores[candidate]), str(result),
                      "--output", str(output), "--samples", str(args.samples), "--seed", str(args.seed)],
                     check=True, env=environment)
             comparison = json.loads(output.read_text(encoding="utf-8"))
