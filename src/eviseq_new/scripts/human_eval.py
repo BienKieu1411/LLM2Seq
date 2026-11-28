@@ -13,7 +13,7 @@ import numpy as np
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(Path(__file__).resolve().parent))
 
-from export_samples import DEFAULT_SOURCE, matched_documents
+from export_samples import DEFAULT_SOURCE, matched_documents, read_rows, source_documents
 
 CRITERIA = ("faithfulness", "coverage", "readability")
 CATEGORIES = 4
@@ -57,6 +57,67 @@ def make_sheet(args: argparse.Namespace) -> None:
     _write_csv(args.output_dir / "key.csv", KEY_COLUMNS, key)
     print(f"{args.n} documents x {len(systems)} systems -> {args.output_dir}")
     print("Give annotators sheet.csv and sources/; keep key.csv to yourself.")
+
+
+def export_all(args: argparse.Namespace) -> None:
+    systems: dict[str, Path] = {}
+    for value in args.system:
+        label, separator, path = value.partition("=")
+        prediction_path = Path(path)
+        if not separator or not label or not prediction_path.is_file():
+            raise SystemExit(f"--system expects LABEL=PATH of an existing file, got {value!r}")
+        if label in systems:
+            raise SystemExit(f"Duplicate system label: {label}")
+        systems[label] = prediction_path
+    if len(systems) < 2:
+        raise SystemExit("Give at least two --system LABEL=PATH arguments")
+
+    documents = source_documents(args.source)
+    source_by_id = {document["id"]: document for document in documents}
+    if len(source_by_id) != len(documents):
+        raise SystemExit(f"Duplicate document IDs in source file: {args.source}")
+
+    predictions: dict[str, dict[str, str]] = {}
+    for label, path in systems.items():
+        rows: dict[str, str] = {}
+        for line_number, row in enumerate(read_rows(path), start=1):
+            identifier = str(row.get("id", "")).strip()
+            prediction = row.get("prediction")
+            if not identifier or not isinstance(prediction, str):
+                raise SystemExit(f"{path}:{line_number} must contain string id and prediction fields")
+            if identifier in rows:
+                raise SystemExit(f"Duplicate prediction ID {identifier!r} in {path}:{line_number}")
+            rows[identifier] = prediction
+        predictions[label] = rows
+        print(f"{label}: {len(rows)} predictions")
+
+    first_label, first_rows = next(iter(predictions.items()))
+    expected_ids = set(first_rows)
+    if not expected_ids:
+        raise SystemExit("The prediction files contain no samples")
+    for label, rows in predictions.items():
+        if set(rows) != expected_ids:
+            missing = len(expected_ids - set(rows))
+            extra = len(set(rows) - expected_ids)
+            raise SystemExit(f"{label} has a different ID set from {first_label}: {missing} missing, {extra} extra")
+    missing_source = expected_ids - set(source_by_id)
+    if missing_source:
+        examples = ", ".join(sorted(missing_source)[:5])
+        raise SystemExit(f"{len(missing_source)} prediction IDs are absent from {args.source}: {examples}")
+
+    ordered_ids = [document["id"] for document in documents if document["id"] in expected_ids]
+    blocks = []
+    for number, identifier in enumerate(ordered_ids, start=1):
+        document = source_by_id[identifier]
+        parts = [f"===== {number}/{len(ordered_ids)} | id: {identifier} =====", "[SOURCE]", document["source"], "",
+                 "[REFERENCE]", document["reference"], ""]
+        for label, rows in predictions.items():
+            parts.extend([f"[{label}]", rows[identifier], ""])
+        blocks.append("\n".join(parts))
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text("\n".join(blocks) + "\n", encoding="utf-8")
+    print(f"Exported all {len(ordered_ids)} shared documents from {len(systems)} systems -> {args.output}")
 
 
 def load_annotations(path: Path) -> list[dict[str, Any]]:
@@ -167,6 +228,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     sheet.add_argument("--n", type=int, default=30)
     sheet.add_argument("--seed", type=int, default=1729)
     sheet.add_argument("--output-dir", type=Path, default=PACKAGE_ROOT / "runs/rebuttal/human_eval")
+    export = commands.add_parser("export", help="export every shared prediction sample to one TXT file")
+    export.add_argument("--system", action="append", required=True, metavar="LABEL=PREDICTIONS.jsonl")
+    export.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
+    export.add_argument("--output", type=Path, required=True)
     results = commands.add_parser("score", help="agreement and system scores from the filled sheets")
     results.add_argument("--key", type=Path, required=True)
     results.add_argument("--annotator", action="append", required=True, metavar="NAME=FILE.csv")
@@ -175,7 +240,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     results.add_argument("--seed", type=int, default=1729)
     results.add_argument("--output", type=Path, default=PACKAGE_ROOT / "runs/rebuttal/human_eval/report.md")
     args = parser.parse_args(argv)
-    make_sheet(args) if args.command == "sheet" else score(args)
+    if args.command == "sheet":
+        make_sheet(args)
+    elif args.command == "export":
+        export_all(args)
+    else:
+        score(args)
 
 
 if __name__ == "__main__":
