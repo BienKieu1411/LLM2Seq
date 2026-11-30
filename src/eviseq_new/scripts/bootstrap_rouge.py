@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Sequence
 
@@ -51,6 +52,35 @@ def _name(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", label)
 
 
+def score_in_parallel(commands: dict[str, list[str]], logs: Path, jobs: int, env: dict[str, str]) -> None:
+    """Run one ROUGE process per system, at most `jobs` at a time; each writes its own log file."""
+    if not commands:
+        return
+
+    def run(label: str) -> Path:
+        log = logs / f"{_name(label)}.rouge.log"
+        with log.open("w", encoding="utf-8") as handle:
+            subprocess.run(commands[label], check=True, env=env, stdout=handle, stderr=subprocess.STDOUT)
+        return log
+
+    workers = min(jobs or len(commands), len(commands))
+    print(f"=== ROUGE: {len(commands)} system(s), {workers} at a time; logs in {logs}", flush=True)
+    failed = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        running = {pool.submit(run, label): label for label in commands}
+        for future in as_completed(running):
+            label = running[future]
+            if future.exception() is None:
+                print(f"ROUGE done: {label}", flush=True)
+            else:
+                log = logs / f"{_name(label)}.rouge.log"
+                tail = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:])
+                print(f"ROUGE failed: {label}\n{tail}", flush=True)
+                failed.append(label)
+    if failed:
+        raise SystemExit(f"ROUGE failed for {', '.join(failed)}; finished systems are kept, rerun to retry")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Official ROUGE for every system and paired bootstrap against one.")
     parser.add_argument("--candidate", required=True, metavar="LABEL=PREDICTIONS.jsonl")
@@ -60,7 +90,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--rouge-home", type=Path,
                         help="folder holding ROUGE-1.5.5.pl (default: $PYROUGE_HOME_DIR, then the server copy)")
+    parser.add_argument("--jobs", type=int, default=0, help="ROUGE processes to run at once (0 = every system)")
     args = parser.parse_args(argv)
+    if args.jobs < 0:
+        raise SystemExit("--jobs must be 0 or positive")
     if args.rouge_home and not (args.rouge_home / "ROUGE-1.5.5.pl").is_file():
         raise SystemExit(f"--rouge-home has no ROUGE-1.5.5.pl: {args.rouge_home}")
     systems: dict[str, Path] = {}
@@ -78,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     elif Path(ROUGE_HOME).is_dir():
         environment.setdefault("PYROUGE_HOME_DIR", ROUGE_HOME)
 
-    scores, changed = {}, set()
+    scores, changed, pending = {}, set(), {}
     for label, rows in align(systems, candidate).items():
         predictions = out / f"{_name(label)}.jsonl"
         text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
@@ -88,11 +121,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             result.unlink(missing_ok=True)
             changed.add(label)
         if not result.exists():
-            print(f"=== ROUGE: {label}", flush=True)
-            subprocess.run(
-                [sys.executable, str(SOURCE_ROOT / "rouge155/evaluate_rouge.py"), str(predictions), "--details",
-                 "--output", str(result)], check=True, env=environment)
+            pending[label] = [sys.executable, str(SOURCE_ROOT / "rouge155/evaluate_rouge.py"), str(predictions),
+                              "--details", "--output", str(result)]
         scores[label] = result
+
+    # drop comparisons of changed systems first, so a failed run cannot leave an outdated one behind
+    for label in scores:
+        if changed & {candidate, label}:
+            (out / f"{_name(candidate)}_vs_{_name(label)}.bootstrap.json").unlink(missing_ok=True)
+    score_in_parallel(pending, out, args.jobs, environment)
 
     lines = [f"| system | ROUGE-1 | ROUGE-2 | ROUGE-L | {candidate} minus system, ROUGE-1 [95% CI] "
              "| ROUGE-2 [95% CI] | ROUGE-L [95% CI] |", "|---|---|---|---|---|---|---|"]
@@ -104,8 +141,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             cells += ["", "", ""]
         else:
             output = out / f"{_name(candidate)}_vs_{_name(label)}.bootstrap.json"
-            if changed & {candidate, label}:
-                output.unlink(missing_ok=True)
             if not output.exists():
                 print(f"=== paired bootstrap: {candidate} vs {label}", flush=True)
                 subprocess.run(

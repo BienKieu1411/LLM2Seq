@@ -24,19 +24,16 @@ fi
 
 # ---- prediction files (JSONL with "reference" and "prediction") --------------
 GOV_SEAM="${GOV_SEAM:-}"
-GOV_VANILLA="${GOV_VANILLA:-}"
 GOV_T5="${GOV_T5:-}"
 GOV_QWEN4B="${GOV_QWEN4B:-}"
 GOV_EXTRA="${GOV_EXTRA:-}"        # more baselines: "Label=/path.jsonl Label2=/path2.jsonl"
 
 BOOK_SEAM="${BOOK_SEAM:-}"
-BOOK_VANILLA="${BOOK_VANILLA:-}"
 BOOK_T5="${BOOK_T5:-}"
 BOOK_QWEN4B="${BOOK_QWEN4B:-}"
 BOOK_EXTRA="${BOOK_EXTRA:-}"
 
 ARXIV_SEAM="${ARXIV_SEAM:-}"
-ARXIV_VANILLA="${ARXIV_VANILLA:-}"
 ARXIV_T5="${ARXIV_T5:-}"
 ARXIV_QWEN4B="${ARXIV_QWEN4B:-}"
 ARXIV_EXTRA="${ARXIV_EXTRA:-}"
@@ -48,6 +45,7 @@ BERTSCORE_MAX_LENGTH="${BERTSCORE_MAX_LENGTH:-512}"   # used only with BERTSCORE
 
 # ---- ROUGE -------------------------------------------------------------------
 ROUGE_HOME="${ROUGE_HOME:-}"      # empty: $PYROUGE_HOME_DIR, then the server copy
+JOBS="${JOBS:-0}"                 # ROUGE processes at once per dataset; 0 = every system
 
 # ---- tokenizer agreement (empty: the server folders in tokenizer_agreement.py)
 PUBMED_TEST="${PUBMED_TEST:-${ROOT}/datasets/pubmed/test.jsonl}"
@@ -75,7 +73,7 @@ wants() {
 collect_systems() {
   local prefix="$1" entry variable label pair
   SYSTEMS=()
-  for entry in SEAM:SEAM VANILLA:Vanilla T5:T5Gemma2 QWEN4B:Qwen3-4B; do
+  for entry in SEAM:SEAM T5:T5Gemma2 QWEN4B:Qwen3-4B; do
     variable="${prefix}_${entry%%:*}"
     label="${entry#*:}"
     [[ -z "${!variable}" ]] || SYSTEMS+=("${label}=${!variable}")
@@ -130,7 +128,11 @@ fi
 
 mkdir -p "${OUT}"
 
+[[ "${JOBS}" =~ ^[0-9]+$ ]] || die "JOBS must be a number, got '${JOBS}'"
+
 # ---- run ---------------------------------------------------------------------
+BOOT_PIDS=()
+BOOT_NAMES=()
 for dataset in ${DATASETS}; do
   prefix="${dataset%%:*}"
   name="${dataset#*:}"
@@ -156,21 +158,48 @@ for dataset in ${DATASETS}; do
       --output "${OUT}/bertscore_truncation_${name}.md"
   fi
 
-  if wants bootstrap; then
-    if [[ ${#SYSTEMS[@]} -lt 2 ]]; then
-      echo "--- ${name}: bootstrap skipped (no baseline path set)"
-      continue
-    fi
-    echo "=== paired bootstrap: ${name}"
-    options=(--candidate "${SYSTEMS[0]}")
-    for pair in "${SYSTEMS[@]:1}"; do
-      options+=(--baseline "${pair}")
-    done
-    [[ -z "${ROUGE_HOME}" ]] || options+=(--rouge-home "${ROUGE_HOME}")
-    "${PYTHON_BIN}" "${ROOT}/scripts/bootstrap_rouge.py" "${options[@]}" \
-      --output-dir "${OUT}/bootstrap_${name}"
-  fi
 done
+
+# The datasets are scored at the same time, each with its own log.
+for dataset in ${DATASETS}; do
+  prefix="${dataset%%:*}"
+  name="${dataset#*:}"
+  seam_variable="${prefix}_SEAM"
+  wants bootstrap || break
+  [[ -n "${!seam_variable}" ]] || continue
+  collect_systems "${prefix}"
+  if [[ ${#SYSTEMS[@]} -lt 2 ]]; then
+    echo "--- ${name}: bootstrap skipped (no baseline path set)"
+    continue
+  fi
+  log="${OUT}/bootstrap_${name}.log"
+  echo "=== paired bootstrap: ${name} started, log ${log}"
+  options=(--candidate "${SYSTEMS[0]}" --jobs "${JOBS}")
+  for pair in "${SYSTEMS[@]:1}"; do
+    options+=(--baseline "${pair}")
+  done
+  [[ -z "${ROUGE_HOME}" ]] || options+=(--rouge-home "${ROUGE_HOME}")
+  [[ ${#BOOT_PIDS[@]} -gt 0 ]] || trap 'trap - INT TERM; kill 0' INT TERM
+  "${PYTHON_BIN}" "${ROOT}/scripts/bootstrap_rouge.py" "${options[@]}" \
+    --output-dir "${OUT}/bootstrap_${name}" >"${log}" 2>&1 &
+  BOOT_PIDS+=("$!")
+  BOOT_NAMES+=("${name}")
+done
+
+failed=""
+index=0
+for pid in ${BOOT_PIDS[@]+"${BOOT_PIDS[@]}"}; do
+  name="${BOOT_NAMES[${index}]}"
+  index=$((index + 1))
+  if wait "${pid}"; then
+    echo "=== paired bootstrap: ${name} finished"
+  else
+    echo "=== paired bootstrap: ${name} FAILED"
+    failed="${failed} ${name}"
+  fi
+  cat "${OUT}/bootstrap_${name}.log"
+done
+trap - INT TERM
 
 if wants tokenizer; then
   echo "=== tokenizer agreement: PubMed test"
@@ -182,4 +211,5 @@ if wants tokenizer; then
   "${PYTHON_BIN}" "${ROOT}/scripts/tokenizer_agreement.py" "${options[@]}"
 fi
 
+[[ -z "${failed}" ]] || die "paired bootstrap failed for:${failed} (results under ${OUT})"
 echo "done; results are under ${OUT}"
