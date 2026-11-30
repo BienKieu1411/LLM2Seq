@@ -58,7 +58,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--output-dir", type=Path, default=PACKAGE_ROOT / "runs/rebuttal/bootstrap")
     parser.add_argument("--samples", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=1729)
+    parser.add_argument("--rouge-home", type=Path,
+                        help="folder holding ROUGE-1.5.5.pl (default: $PYROUGE_HOME_DIR, then the server copy)")
     args = parser.parse_args(argv)
+    if args.rouge_home and not (args.rouge_home / "ROUGE-1.5.5.pl").is_file():
+        raise SystemExit(f"--rouge-home has no ROUGE-1.5.5.pl: {args.rouge_home}")
     systems: dict[str, Path] = {}
     for value in (args.candidate, *args.baseline):
         label, separator, path = value.partition("=")
@@ -69,7 +73,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     out = args.output_dir.resolve()
     out.mkdir(parents=True, exist_ok=True)
     environment = {**os.environ, "PYTHONPATH": str(SOURCE_ROOT)}
-    if Path(ROUGE_HOME).is_dir():
+    if args.rouge_home:
+        environment["PYROUGE_HOME_DIR"] = str(args.rouge_home.resolve())
+    elif Path(ROUGE_HOME).is_dir():
         environment.setdefault("PYROUGE_HOME_DIR", ROUGE_HOME)
 
     scores, changed = {}, set()
